@@ -83,6 +83,11 @@ Filename: "{app}\{#AppExe}"; Parameters: "--uninstall --keep-files"; Flags: runh
 
 [UninstallDelete]
 Type: files; Name: "{app}\*.old"
+; 托盘程序的日志（后台助手的日志在 %ProgramData%\TouchToggle，由 --uninstall 删除）
+Type: files; Name: "{localappdata}\TouchToggle\touchtoggle.log"
+Type: files; Name: "{localappdata}\TouchToggle\touchtoggle.log.old"
+Type: files; Name: "{localappdata}\TouchToggle\log-view.txt"
+Type: dirifempty; Name: "{localappdata}\TouchToggle"
 
 [Registry]
 ; 只在卸载时删除程序设置（如“联动”）

@@ -21,6 +21,8 @@
 - **精致的面板**：仿 Windows 快速设置的弹出面板，跟随系统深色 / 浅色模式与强调色，开关带动画，支持高 DPI。
 - **托盘图标显示状态**：绿色 = 触摸屏全部开启，橙色 = 部分开启，红色带斜线 = 全部关闭。
 - **只需一次管理员授权**：程序本身以普通权限运行，安装时授权一次，之后开关设备不再弹出 UAC。
+- **如实显示“重启后关闭”**：设备被其他程序占用（例如华硕 ScreenXpert）时，Windows 无法当场关闭它，只会标记为重启后关闭。面板会标明这种状态，重新打开开关即可撤销，也可以点“强制关闭”让它立即关闭。
+- **运行日志**：点面板底部的“日志”，可以查看每次操作的结果、失败原因，以及是哪个程序占用了设备。
 - **开机自启动**：一键开启，写在当前用户的启动项中，不需要管理员。
 - **零依赖**：单个 C# 文件，用 Windows 自带的 .NET Framework 编译器即可构建。
 
@@ -42,11 +44,32 @@
 ### 使用
 
 1. 安装后，任务栏右下角会出现图标。
-2. **左键**点击图标打开面板；**右键**有“打开面板 / 退出”。
+2. **左键**点击图标打开面板；**右键**有“打开面板 / 查看日志 / 退出”。
 3. 直接点击开关或拖动亮度滑块即可，不会弹出管理员提示。
 4. 在“设置”中可以开启或关闭**开机自启动**。
 
 > ⚠️ 关闭笔记本自带的触摸板后，只能用触摸屏或外接鼠标操作，请注意。
+
+### 强制关闭
+
+设备显示“重启后关闭”时，旁边会出现“强制关闭”。点击后先列出占用设备的程序，**确认后才会执行**：
+
+1. 结束列出的程序。属于某个服务的，会先停止该服务，同时结束这个服务启动的其他程序。
+2. 让设备重新加载，使它立即关闭。必要时会重新加载整块屏幕的触摸控制器，触摸和手写笔会中断一两秒。
+3. 恢复停止的服务，重新打开应用商店应用。其他程序需要自己重新打开，确认时会标明。
+
+被结束的程序里未保存的内容会丢失。Windows 系统程序不会被结束；如果设备被它们占用，强制关闭可能失败，这时重启电脑即可。
+
+### 日志
+
+点面板底部的“日志”，或右键菜单里的“查看日志”，会把下面两份日志按时间合并，用记事本打开：
+
+| 日志 | 位置 | 内容 |
+|---|---|---|
+| 界面 | `%LocalAppData%\TouchToggle\touchtoggle.log` | 启动和退出、每次操作及结果、设备状态变化、程序错误 |
+| 助手 | `%ProgramData%\TouchToggle\helper.log` | 启用 / 禁用设备的详细结果，以及占用设备的程序 |
+
+每份日志超过 512 KB 时会另存为 `.old`，只保留最近一份。日志只保存在本机，不会上传。升级或重新安装时，助手日志会清空。
 
 ### 工作原理
 
@@ -55,24 +78,25 @@
 | 部分 | 权限 | 作用 |
 |---|---|---|
 | 托盘程序 | 普通用户 | 显示面板，通过 WMI 读取设备状态；直接调节内置屏（WMI）和外接显示器（DDC/CI）的亮度 |
-| 后台助手（计划任务 `TouchToggle-Helper`） | SYSTEM | 调用 `pnputil /enable-device`、`/disable-device`；读写 ScreenPad 背光（华硕 ATK WMI 需要管理员） |
+| 后台助手（计划任务 `TouchToggle-Helper`） | SYSTEM | 调用 `pnputil /enable-device`、`/disable-device`，未生效时改用 SetupAPI；读写 ScreenPad 背光（华硕 ATK WMI 需要管理员） |
 
 1. 托盘程序把请求写到 `%ProgramData%\TouchToggle\queue\*.req`，然后运行 `schtasks /run /tn TouchToggle-Helper`。
 2. 计划任务以 SYSTEM 身份启动 `C:\Program Files\TouchToggle\TouchToggle.exe --helper`，读取请求并执行。完成后把 ScreenPad 亮度写到 `%ProgramData%\TouchToggle\state.txt`，这个目录只有管理员可写。
 3. 托盘程序轮询设备状态或 `state.txt`，确认生效后删除请求文件。
 
-请求文件每行一条：`1 <设备ID>` 启用，`0 <设备ID>` 禁用，`B <20-255>` 设置 ScreenPad 背光，`Q` 只查询。
+请求文件每行一条：`1 <设备ID>` 启用，`0 <设备ID>` 禁用，`F <设备ID>|<PID>,<PID>` 强制关闭（后面是用户确认过可以结束的程序），`B <20-255>` 设置 ScreenPad 背光，`Q` 只查询。
 
 拖动亮度滑块时，后台只写入最新的值，不会因为请求太多而卡顿。
 
 **安全措施**
 
 - 后台助手只接受当前枚举到的 HID 数字化仪设备（触摸屏 / 手写笔 / 触摸板），其他设备一律忽略。
+- 强制关闭时，后台助手只结束同时满足三个条件的程序：用户确认过、系统日志记录它占用过这块屏幕、不是 Windows 系统程序。
 - 被提权运行的程序位于只有管理员可写的 `Program Files` 中。
 - 后台助手以 SYSTEM 身份运行，不继承用户的环境变量，例如 `COR_PROFILER`。
 - 计划任务只授予当前用户“读取 + 运行”权限，不能修改。
 - 请求目录由安装程序重新创建，所有者是管理员，只有 SYSTEM、管理员和安装时的用户能访问。
-- 后台助手对请求目录只读：不写、不删、跳过符号链接，并忽略两分钟前的旧请求。
+- 后台助手对请求目录只读：不写、不删、跳过符号链接，并忽略两分钟前的旧请求。处理过的请求会记录下来，不会重复执行。
 - 调用系统程序时一律使用 `System32` 下的完整路径。
 
 ### 卸载
@@ -88,7 +112,7 @@
 - 后台助手的计划任务
 - `%ProgramData%\TouchToggle`
 - 开机启动项
-- 程序设置
+- 程序设置和日志
 
 ### 从源码构建
 
@@ -137,6 +161,8 @@ A small Windows tray utility that lets you **turn individual touchscreens, pens 
 - **Polished flyout**: modeled on Windows Quick Settings. It follows the system dark/light mode and accent color, has animated switches and supports high DPI.
 - **Status at a glance**: the tray icon is green when all touchscreens are on, orange when some are, and red with a slash when all are off.
 - **Admin only once**: the app runs as a normal user. You approve UAC once at install time, and toggling devices never prompts again.
+- **Honest about "off after restart"**: when another program (e.g. ASUS ScreenXpert) is holding a device, Windows can't turn it off right away and only marks it to be off after a restart. The panel shows this state, and flipping the switch back on cancels it. You can also click "强制关闭" (force off) to turn it off right away.
+- **Logs**: click "日志" (log) at the bottom of the panel to see the result of every action, why it failed, and which program was holding the device.
 - **Start with Windows**: one switch. It uses the per-user Run key, so no admin is needed.
 - **No dependencies**: a single C# file, built with the .NET Framework compiler that ships with Windows.
 
@@ -158,13 +184,34 @@ The install location is fixed to `Program Files`. The helper runs the installed 
 ### Usage
 
 1. After installing, an icon appears in the notification area.
-2. **Left-click** the icon to open the panel. **Right-click** gives "Open panel / Exit".
+2. **Left-click** the icon to open the panel. **Right-click** gives "Open panel / View log / Exit".
 3. Flip the switches or drag the brightness sliders. There are no admin prompts.
 4. Under Settings you can turn **start with Windows** on or off.
 
 > ⚠️ If you disable the laptop's built-in touchpad, you'll need the touchscreen or an external mouse to get around.
 
 The UI is currently in Chinese.
+
+### Force off
+
+When a device shows "重启后关闭" (off after restart), a "强制关闭" (force off) link appears next to it. It first lists the programs holding the device and **does nothing until you confirm**:
+
+1. It ends the listed programs. If one belongs to a service, that service is stopped first, along with the other programs the service started.
+2. It reloads the device so that it turns off right away. If needed, it reloads the whole touch controller of that screen, which interrupts touch and pen for a second or two.
+3. It restarts the stopped services and reopens Microsoft Store apps. Other programs have to be reopened by hand; the confirmation tells you which.
+
+Unsaved work in the ended programs is lost. Windows system programs are never ended. If one of them is holding the device, force off may fail, and restarting the PC will do the job.
+
+### Logs
+
+Click "日志" at the bottom of the panel, or "查看日志" in the right-click menu. The two logs below are merged by time and opened in Notepad:
+
+| Log | Location | Contents |
+|---|---|---|
+| App (界面) | `%LocalAppData%\TouchToggle\touchtoggle.log` | Start and exit, each action and its result, device state changes, app errors |
+| Helper (助手) | `%ProgramData%\TouchToggle\helper.log` | Detailed results of enabling / disabling devices, and which programs were holding them |
+
+A log over 512 KB is renamed to `.old`, and only the latest one is kept. Logs stay on your PC and are never uploaded. Upgrading or reinstalling clears the helper log.
 
 ### How it works
 
@@ -173,24 +220,25 @@ Changing a device's enabled state requires admin rights in Windows, so the app i
 | Part | Privilege | Role |
 |---|---|---|
 | Tray app | Standard user | Shows the panel and reads device state via WMI. Sets built-in panel (WMI) and external monitor (DDC/CI) brightness directly |
-| Helper (scheduled task `TouchToggle-Helper`) | SYSTEM | Runs `pnputil /enable-device` and `/disable-device`. Reads and sets ScreenPad backlight (ASUS ATK WMI requires admin) |
+| Helper (scheduled task `TouchToggle-Helper`) | SYSTEM | Runs `pnputil /enable-device` and `/disable-device`, falling back to SetupAPI if that has no effect. Reads and sets ScreenPad backlight (ASUS ATK WMI requires admin) |
 
 1. The tray app writes a request to `%ProgramData%\TouchToggle\queue\*.req`, then runs `schtasks /run /tn TouchToggle-Helper`.
 2. The task starts `C:\Program Files\TouchToggle\TouchToggle.exe --helper` as SYSTEM, and the helper applies each request. It then writes the ScreenPad level to `%ProgramData%\TouchToggle\state.txt`, in a folder only admins can write to.
 3. The tray app polls device state or `state.txt` until the change takes effect, then deletes its request.
 
-Each line of a request file is one command: `1 <device ID>` enables, `0 <device ID>` disables, `B <20-255>` sets the ScreenPad backlight, and `Q` only queries it.
+Each line of a request file is one command: `1 <device ID>` enables, `0 <device ID>` disables, `F <device ID>|<PID>,<PID>` forces it off (followed by the programs the user agreed to end), `B <20-255>` sets the ScreenPad backlight, and `Q` only queries it.
 
 While you drag a brightness slider, only the latest value is written, so a burst of requests never queues up.
 
 **Safeguards**
 
 - The helper only acts on currently enumerated HID digitizer devices (touchscreen / pen / touchpad). Any other device ID is ignored.
+- When forcing a device off, the helper only ends a program if the user confirmed it, the system log shows it has held that screen, and it isn't a Windows system program.
 - The elevated binary lives in `Program Files`, which only admins can write to.
 - The helper runs as SYSTEM, so it doesn't inherit the user's environment variables (e.g. `COR_PROFILER`).
 - The scheduled task grants the current user read + run rights only, not modify.
 - The installer recreates the queue folder with Administrators as owner. Only SYSTEM, Administrators and the installing user can access it.
-- The helper treats the queue as read-only: it never writes or deletes there, skips symlinks, and ignores requests older than two minutes.
+- The helper treats the queue as read-only: it never writes or deletes there, skips symlinks, and ignores requests older than two minutes. It records the requests it has handled, so none runs twice.
 - System tools are always launched by their full `System32` path.
 
 ### Uninstall
@@ -206,7 +254,7 @@ The uninstaller closes the tray app and removes everything, leaving nothing behi
 - The helper's scheduled task
 - `%ProgramData%\TouchToggle`
 - The start-with-Windows entry
-- The app's settings
+- The app's settings and logs
 
 ### Build from source
 

@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -14,7 +15,9 @@ using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.ServiceProcess;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -24,9 +27,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("TouchToggle")]
 [assembly: AssemblyCompany("willlllliams")]
 [assembly: AssemblyCopyright("Copyright © 2026 TouchToggle contributors · MIT License")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
-[assembly: AssemblyInformationalVersion("1.2.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyInformationalVersion("1.4.0")]
 
 namespace TouchToggle
 {
@@ -36,7 +39,123 @@ namespace TouchToggle
         public string Kind;
         public string Title;
         public string Detail;
-        public bool Enabled;
+        public bool Enabled;      // 现在是否在工作
+        public bool PendingOff;   // 现在仍在工作，但已标记为禁用，重启后关闭（停用时设备被其他程序占用）
+
+        // 用户选择的状态，即开关应该显示的位置
+        public bool On { get { return Enabled && !PendingOff; } }
+
+        public string StateText { get { return PendingOff ? "重启后关闭" : Enabled ? "开启" : "关闭"; } }
+    }
+
+    // 运行日志。托盘程序写在 %LocalAppData%\TouchToggle，后台助手写在只有管理员可写的 %ProgramData%\TouchToggle；
+    // “查看日志”时按时间合并成一个文件。每条一行，以时间开头。File 为 null 时不记录
+    static class Log
+    {
+        const long MaxSize = 512 * 1024;
+        static readonly object gate = new object();
+        static string file, tag;
+
+        public static string UserDir
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TouchToggle"); }
+        }
+
+        public static string UserFile { get { return Path.Combine(UserDir, "touchtoggle.log"); } }
+        static string ViewFile { get { return Path.Combine(UserDir, "log-view.txt"); } }
+
+        public static void Open(string path, string name)
+        {
+            lock (gate) { file = path; tag = name; }
+        }
+
+        public static void Write(string message)
+        {
+            lock (gate)
+            {
+                if (file == null) return;
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(file));
+                    var fi = new FileInfo(file);
+                    if (fi.Exists && fi.Length > MaxSize)
+                    {
+                        File.Delete(file + ".old");
+                        File.Move(file, file + ".old");
+                    }
+                    File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture)
+                        + "  [" + tag + "] " + OneLine(message) + "\r\n", Encoding.UTF8);
+                }
+                catch (Exception) { }   // 日志写不进去不应影响功能
+            }
+        }
+
+        public static void Error(string what, Exception ex) { Write("错误：" + what + "：" + ex); }
+
+        static string OneLine(string s)
+        {
+            var parts = s.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            return string.Join(" | ", Array.ConvertAll(parts, p => p.Trim()));
+        }
+
+        public static List<string> Merge(params string[] files)
+        {
+            var lines = new List<KeyValuePair<string, int>>();
+            foreach (string f in files)
+                foreach (string p in new[] { f + ".old", f })
+                {
+                    if (!File.Exists(p)) continue;
+                    try
+                    {
+                        // 另一个进程可能正在写
+                        using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                        using (var r = new StreamReader(fs, Encoding.UTF8))
+                            for (string line; (line = r.ReadLine()) != null;)
+                                if (line.Length > 0) lines.Add(new KeyValuePair<string, int>(line, lines.Count));
+                    }
+                    catch (Exception ex) { lines.Add(new KeyValuePair<string, int>("无法读取 " + p + "：" + ex.Message, lines.Count)); }
+                }
+            // 时间相同的保持原来的先后
+            lines.Sort((a, b) =>
+            {
+                int c = string.CompareOrdinal(Stamp(a.Key), Stamp(b.Key));
+                return c != 0 ? c : a.Value.CompareTo(b.Value);
+            });
+            return lines.ConvertAll(l => l.Key);
+        }
+
+        static string Stamp(string line) { return line.Length > 23 ? line.Substring(0, 23) : line; }
+
+        // 合并两份日志并用记事本打开。返回 null 表示成功
+        public static string View()
+        {
+            try
+            {
+                var lines = Merge(UserFile, Helper.LogFile);
+                if (lines.Count == 0) lines.Add("还没有日志");
+                Directory.CreateDirectory(UserDir);
+                File.WriteAllLines(ViewFile, lines.ToArray(), Encoding.UTF8);
+                using (Process.Start(new ProcessStartInfo(Shell.Sys("notepad.exe"), "\"" + ViewFile + "\"") { UseShellExecute = false })) { }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Error("打开日志失败", ex);
+                return "无法打开日志";
+            }
+        }
+
+        // 卸载时清除当前用户的日志，之后不再记录
+        public static void Clear()
+        {
+            lock (gate)
+            {
+                file = null;
+                foreach (string f in new[] { UserFile, UserFile + ".old", ViewFile })
+                    try { File.Delete(f); } catch (Exception) { }
+                try { Directory.Delete(UserDir); } catch (Exception) { }
+            }
+        }
     }
 
     static class Devices
@@ -76,12 +195,28 @@ namespace TouchToggle
                         Kind = kind,
                         Enabled = err == null || Convert.ToUInt32(err) != 22,   // 22 = 设备已禁用
                     };
+                    d.PendingOff = d.Enabled && MarkedDisabled(id);
                     Describe(d, name, screens);
                     list.Add(d);
                 }
             }
             list.Sort((a, b) => string.CompareOrdinal(a.Title + a.InstanceId, b.Title + b.InstanceId));
             return list;
+        }
+
+        // 停用设备时 Windows 先写下“已禁用”标记，再停止设备；设备被占用时只完成前一步，重启后才真正关闭。
+        // 普通权限即可读取
+        static bool MarkedDisabled(string id)
+        {
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\" + id))
+                {
+                    object v = k == null ? null : k.GetValue("ConfigFlags");
+                    return v is int && ((int)v & 1) != 0;   // CONFIGFLAG_DISABLED
+                }
+            }
+            catch (Exception) { return false; }
         }
 
         static void Describe(TouchDevice d, string name, Dictionary<string, string[]> screens)
@@ -168,16 +303,451 @@ namespace TouchToggle
             return result;
         }
 
-        // 需要管理员权限，只在后台助手中调用。返回 null 表示成功，否则为错误信息
-        public static string SetEnabled(TouchDevice d, bool enable)
+        // 需要管理员权限，只在后台助手中调用。结果写入日志，由托盘程序重新读取设备状态来确认
+        public static void SetEnabled(TouchDevice d, bool enable)
         {
-            if (d.InstanceId.IndexOf('"') >= 0) return d.Title + "：设备 ID 无效";
+            string what = (enable ? "开启 " : "关闭 ") + d.Title + " [" + d.InstanceId + "]";
+            if (d.InstanceId.IndexOf('"') >= 0) { Log.Write(what + "：设备 ID 无效"); return; }
+
+            DateTime start = DateTime.UtcNow;
             string output;
             int code = Shell.Run(Shell.Sys("pnputil.exe"),
                 (enable ? "/enable-device " : "/disable-device ") + "\"" + d.InstanceId + "\"", out output);
-            if (code == 0) return null;
-            if (code == 3010) return d.Title + "：需要重启后生效";
-            return d.Title + "：操作失败 (" + code + ")";
+            TouchDevice now = Load().Find(x => x.InstanceId == d.InstanceId);
+
+            // 设备有尚未完成的更改（等待重启）时，pnputil 会拒绝操作，返回值却是 0。改用和设备管理器相同的接口
+            if (now != null && now.On != enable)
+            {
+                int err = ChangeState(d.InstanceId, enable);
+                Log.Write(what + "：pnputil 未生效，改用 SetupAPI，返回 " + err);
+                now = Load().Find(x => x.InstanceId == d.InstanceId);
+            }
+
+            string state = now == null ? "设备已不存在" : now.StateText;
+            bool ok = now != null && now.On == enable;
+            Log.Write(what + (ok ? "：完成" : "：失败") + "，当前状态：" + state + "，pnputil 返回 " + code + (ok && code == 0 ? "" : "，输出：" + output));
+            if (!enable && now != null && now.Enabled)
+            {
+                string apps = Blocking.Describe(d.InstanceId, start);
+                if (apps != null) Log.Write(d.Title + " 正被以下程序占用，无法立即关闭：" + apps);
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SP_DEVINFO_DATA { public int cbSize; public Guid ClassGuid; public int DevInst; public IntPtr Reserved; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SP_PROPCHANGE_PARAMS { public int cbSize, InstallFunction, StateChange, Scope, HwProfile; }
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        static extern IntPtr SetupDiCreateDeviceInfoList(IntPtr classGuid, IntPtr hwnd);
+        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool SetupDiOpenDeviceInfoW(IntPtr set, string id, IntPtr hwnd, int flags, ref SP_DEVINFO_DATA data);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        static extern bool SetupDiSetClassInstallParamsW(IntPtr set, ref SP_DEVINFO_DATA data, ref SP_PROPCHANGE_PARAMS p, int size);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        static extern bool SetupDiCallClassInstaller(int function, IntPtr set, ref SP_DEVINFO_DATA data);
+        [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Locate_DevNodeW(out int dev, string id, int flags);
+        [DllImport("cfgmgr32.dll")] static extern int CM_Get_Parent(out int parent, int dev, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_IDW(int dev, StringBuilder id, int length, int flags);
+        [DllImport("cfgmgr32.dll")] static extern int CM_Disable_DevNode(int dev, int flags);
+        [DllImport("cfgmgr32.dll")] static extern int CM_Enable_DevNode(int dev, int flags);
+        [DllImport("cfgmgr32.dll")] static extern int CM_Reenumerate_DevNode(int dev, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        static extern int CM_Query_And_Remove_SubTreeW(int dev, out int vetoType, StringBuilder vetoName, int length, int flags);
+
+        // 等设备变为关闭。重新加载时设备会短暂消失，所以多查几次
+        static bool IsOff(string id)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                TouchDevice d = Load().Find(x => string.Equals(x.InstanceId, id, StringComparison.OrdinalIgnoreCase));
+                if (d != null && !d.Enabled) return true;
+                Thread.Sleep(300);
+            }
+            return false;
+        }
+
+        // 强制关闭：结束占用设备的程序，让设备重新加载（已标记禁用的设备重新加载后就不会再启动），最后恢复停止的服务
+        public static void ForceOff(TouchDevice d, HashSet<int> confirmed)
+        {
+            string what = "强制关闭 " + d.Title + " [" + d.InstanceId + "]";
+            Log.Write(what + "：开始");
+            if (d.On)
+            {
+                SetEnabled(d, false);
+                d = Load().Find(x => x.InstanceId == d.InstanceId) ?? d;
+            }
+            if (!d.Enabled) return;
+            if (!d.PendingOff) { Log.Write(what + "：失败，无法标记为禁用"); return; }
+
+            DateTime start = DateTime.UtcNow;
+            var services = new List<string>();
+            try
+            {
+                services = Blocking.Stop(d.InstanceId, confirmed);
+                bool ok = StopNow(d.InstanceId);
+                Log.Write(what + (ok ? "：完成" : "：失败，重启后仍会关闭"));
+                string apps = ok ? null : Blocking.Describe(d.InstanceId, start);
+                if (apps != null) Log.Write(d.Title + " 仍被以下程序占用：" + apps);
+            }
+            finally { Blocking.Restore(services); }
+        }
+
+        // 由轻到重依次尝试，成功即停
+        static bool StopNow(string id)
+        {
+            int dev, parent, cr = CM_Locate_DevNodeW(out dev, id, 0);
+            if (cr != 0) { Log.Write("找不到设备节点，返回 " + cr); return false; }
+
+            cr = CM_Disable_DevNode(dev, 4 | 8);   // CM_DISABLE_UI_NOT_OK | CM_DISABLE_PERSIST
+            bool ok = IsOff(id);
+            Log.Write("强制关闭 1/3 直接停用：返回 " + cr + (ok ? "，已关闭" : "，未关闭"));
+            if (ok) return true;
+
+            cr = CM_Get_Parent(out parent, dev, 0);
+            if (cr != 0) { Log.Write("找不到上级设备，返回 " + cr); return false; }
+            int vetoType;
+            var veto = new StringBuilder(512);
+            cr = CM_Query_And_Remove_SubTreeW(dev, out vetoType, veto, veto.Capacity, 1 | 2);   // CM_REMOVE_UI_NOT_OK | CM_REMOVE_NO_RESTART
+            int cr2 = CM_Reenumerate_DevNode(parent, 1);   // CM_REENUMERATE_SYNCHRONOUS
+            ok = IsOff(id);
+            Log.Write("强制关闭 2/3 重新加载设备：返回 " + cr + " / " + cr2
+                + (cr == 0 ? "" : "，被阻止（类型 " + vetoType + "）：" + veto) + (ok ? "，已关闭" : "，未关闭"));
+            if (ok) return true;
+
+            // 重新加载整个触摸控制器（同一块屏幕的触摸和手写笔会中断一两秒）。
+            // 只在上级是同一硬件时才做，避免影响其他设备
+            var pid = new StringBuilder(512);
+            if (CM_Get_Device_IDW(parent, pid, pid.Capacity, 0) != 0
+                || pid.ToString().ToUpperInvariant().IndexOf(Blocking.Hardware(id), StringComparison.Ordinal) < 0)
+            {
+                Log.Write("上级设备 " + pid + " 不是同一硬件，不重新加载");
+                return false;
+            }
+            try { cr = CM_Disable_DevNode(parent, 4); }   // 不带 PERSIST：万一没能重新启用，重启电脑也会恢复
+            finally
+            {
+                cr2 = -1;
+                for (int i = 0; i < 5 && cr2 != 0; i++)
+                {
+                    if (i > 0) Thread.Sleep(500);
+                    cr2 = CM_Enable_DevNode(parent, 0);
+                }
+            }
+            ok = IsOff(id);
+            Log.Write("强制关闭 3/3 重新加载 " + pid + "：返回 " + cr + " / " + cr2 + (ok ? "，已关闭" : "，未关闭"));
+            return ok;
+        }
+
+        // 返回 0 表示成功，否则为 Win32 错误码
+        static int ChangeState(string id, bool enable)
+        {
+            const int DIF_PROPERTYCHANGE = 0x12;
+            IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+            if (set == new IntPtr(-1)) return Marshal.GetLastWin32Error();
+            try
+            {
+                var data = new SP_DEVINFO_DATA();
+                data.cbSize = Marshal.SizeOf(data);
+                // cbSize 是开头 SP_CLASSINSTALL_HEADER 的大小；StateChange 1 = DICS_ENABLE、2 = DICS_DISABLE，Scope 1 = DICS_FLAG_GLOBAL
+                var p = new SP_PROPCHANGE_PARAMS { cbSize = 8, InstallFunction = DIF_PROPERTYCHANGE, StateChange = enable ? 1 : 2, Scope = 1 };
+                if (!SetupDiOpenDeviceInfoW(set, id, IntPtr.Zero, 0, ref data)
+                    || !SetupDiSetClassInstallParamsW(set, ref data, ref p, Marshal.SizeOf(p))
+                    || !SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, ref data)) return Marshal.GetLastWin32Error();
+                return 0;
+            }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+        }
+    }
+
+    // 占用触摸设备、使它无法立即关闭的程序
+    class Blocker
+    {
+        public int Pid;
+        public string Name;
+        public bool Protected;        // Windows 系统程序，不会结束
+        public string Service;        // 它所属的服务：先停止服务再结束它，否则服务会马上重新启动它；完成后恢复服务
+        public int ServicePid;
+        public string AppId;          // 应用商店应用的 ID，完成后用它重新打开
+
+        public bool Restores { get { return Service != null || AppId != null; } }
+    }
+
+    static class Blocking
+    {
+        class Veto { public int Pid; public string Path, Instance; }
+
+        class Proc { public int Pid, Parent; public string Name, Path, Created; }
+
+        // HID\ELAN9008&COL01\5&... → ELAN9008，同一块屏幕的触摸、手写笔等设备相同
+        public static string Hardware(string id)
+        {
+            string[] parts = id.Split('\\');
+            return Regex.Replace(parts.Length > 1 ? parts[1] : id, "&(MI|COL).*", "", RegexOptions.IgnoreCase).ToUpperInvariant();
+        }
+
+        // Windows 每次因设备被占用而停用失败时，都会在系统日志里记下占用它的程序（Kernel-PnP 事件 225）
+        static List<Veto> Vetoes(DateTime sinceUtc)
+        {
+            var list = new List<Veto>();
+            try
+            {
+                string q = "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=225 and TimeCreated[@SystemTime>='"
+                    + sinceUtc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture) + "']]]";
+                using (var reader = new EventLogReader(new EventLogQuery("System", PathType.LogName, q)))
+                    for (EventRecord e; (e = reader.ReadEvent()) != null;)
+                        using (e)
+                        {
+                            // ProcessId, ProcessNameLength, ProcessName, DeviceInstanceLength, DeviceInstance
+                            if (e.Properties.Count < 5) continue;
+                            list.Add(new Veto
+                            {
+                                Pid = Convert.ToInt32(e.Properties[0].Value),
+                                Path = e.Properties[2].Value as string ?? "",
+                                Instance = e.Properties[4].Value as string ?? "",
+                            });
+                        }
+            }
+            catch (Exception ex) { Log.Error("读取系统日志失败", ex); }
+            return list;
+        }
+
+        // 某个时间之后阻止停用该设备的程序，用于日志；没有则为 null
+        public static string Describe(string id, DateTime sinceUtc)
+        {
+            var apps = new List<string>();
+            foreach (var v in Vetoes(sinceUtc))
+            {
+                if (!string.Equals(v.Instance, id, StringComparison.OrdinalIgnoreCase)) continue;
+                string app = FileName(v.Path) + " (PID " + v.Pid + ")";
+                if (!apps.Contains(app)) apps.Add(app);
+            }
+            return apps.Count == 0 ? null : string.Join("、", apps.ToArray());
+        }
+
+        static string FileName(string path) { return path.Substring(path.LastIndexOf('\\') + 1); }
+
+        // 去掉盘符或 \Device\HarddiskVolumeN，便于比较
+        static string Tail(string path)
+        {
+            return Regex.Replace(path, @"^(\\Device\\HarddiskVolume\d+|[A-Za-z]:)", "", RegexOptions.IgnoreCase);
+        }
+
+        // Windows 目录下的都算系统程序；厂商驱动自带的程序放在 DriverStore 里，不算
+        static bool IsSystem(string tail)
+        {
+            string win = Tail(Environment.GetFolderPath(Environment.SpecialFolder.Windows)) + "\\";
+            return tail.StartsWith(win, StringComparison.OrdinalIgnoreCase)
+                && !tail.StartsWith(win + @"System32\DriverStore\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 开机以来占用过这块屏幕、并且现在仍在运行的程序。
+        // 程序可能重新启动过（PID 变了），所以按程序文件查找，不按 PID
+        public static List<Blocker> Find(string id)
+        {
+            string hw = Hardware(id);
+            var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var boot = DateTime.UtcNow.AddSeconds(-(double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
+            foreach (var v in Vetoes(boot))
+                if (v.Path.Length > 0 && Hardware(v.Instance) == hw) paths.Add(Tail(v.Path));
+
+            var found = new List<Blocker>();
+            if (paths.Count == 0) return found;
+
+            var procs = Processes();
+            var services = Services();
+            foreach (var p in procs.Values)
+                foreach (string path in paths)
+                {
+                    if (!string.Equals(p.Name, FileName(path), StringComparison.OrdinalIgnoreCase)) continue;
+                    // 普通权限读不到高权限进程的路径，只能比较文件名；助手以 SYSTEM 运行，会比较完整路径
+                    if (!string.IsNullOrEmpty(p.Path) && !string.Equals(Tail(p.Path), path, StringComparison.OrdinalIgnoreCase)) continue;
+                    var b = new Blocker { Pid = p.Pid, Name = p.Name, Protected = IsSystem(path) };
+                    Proc parent;
+                    string[] svc;
+                    if (services.TryGetValue(p.Pid, out svc)) { b.Service = svc[0]; b.ServicePid = p.Pid; }
+                    else if (procs.TryGetValue(p.Parent, out parent) && string.CompareOrdinal(parent.Created, p.Created) <= 0
+                             && services.TryGetValue(parent.Pid, out svc)) { b.Service = svc[0]; b.ServicePid = parent.Pid; }
+                    found.Add(b);
+                    break;
+                }
+            found.Sort((x, y) => string.Compare(x.Name, y.Name, StringComparison.OrdinalIgnoreCase));
+            return found;
+        }
+
+        static Dictionary<int, Proc> Processes()
+        {
+            var result = new Dictionary<int, Proc>();
+            using (var s = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId, Name, ExecutablePath, CreationDate FROM Win32_Process"))
+                foreach (ManagementObject mo in s.Get())
+                {
+                    var p = new Proc
+                    {
+                        Pid = Convert.ToInt32(mo["ProcessId"]),
+                        Parent = Convert.ToInt32(mo["ParentProcessId"]),
+                        Name = mo["Name"] as string ?? "",
+                        Path = mo["ExecutablePath"] as string,
+                        Created = mo["CreationDate"] as string ?? "",
+                    };
+                    result[p.Pid] = p;
+                }
+            return result;
+        }
+
+        // 可以停止的第三方服务：PID → { 服务名, 程序路径（不含盘符） }。排除系统服务和共用一个进程的服务
+        static Dictionary<int, string[]> Services()
+        {
+            var result = new Dictionary<int, string[]>();
+            var shared = new HashSet<int>();
+            using (var s = new ManagementObjectSearcher("SELECT Name, ProcessId, PathName FROM Win32_Service WHERE ProcessId <> 0 AND AcceptStop = TRUE"))
+                foreach (ManagementObject mo in s.Get())
+                {
+                    int pid = Convert.ToInt32(mo["ProcessId"]);
+                    string path = Tail((mo["PathName"] as string ?? "").TrimStart('"'));
+                    if (result.ContainsKey(pid)) { shared.Add(pid); continue; }
+                    if (IsSystem(path)) continue;
+                    int exe = path.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                    result[pid] = new[] { (string)mo["Name"], exe < 0 ? path : path.Substring(0, exe + 4) };
+                }
+            foreach (int pid in shared) result.Remove(pid);
+            return result;
+        }
+
+        // ---- 以下只在后台助手中调用 ----
+
+        // 结束占用设备的程序。只结束用户在面板上确认过的（confirmed 是进程 ID），且助手自己也查到它占用了设备。
+        // 返回停止了的服务，完成后要用 Restore 恢复
+        public static List<string> Stop(string id, HashSet<int> confirmed)
+        {
+            var stopped = new List<string>();
+            foreach (var b in Find(id))
+            {
+                string name = b.Name + " (PID " + b.Pid + ")";
+                if (b.Protected) { Log.Write(name + " 是系统程序，不结束"); continue; }
+                if (!confirmed.Contains(b.Pid)) { Log.Write(name + " 未经用户确认，不结束"); continue; }
+                if (b.Service != null && !stopped.Contains(b.Service))
+                {
+                    stopped.Add(b.Service);   // 先记下，即使停止时出错也会尝试恢复
+                    StopService(b.Service, b.ServicePid);
+                }
+                Kill(b.Pid, b.Name);
+            }
+            return stopped;
+        }
+
+        static void StopService(string service, int pid)
+        {
+            // 服务启动的同目录下的子进程也要结束，否则恢复服务后会有两份
+            var children = new List<Proc>();
+            try
+            {
+                var procs = Processes();
+                Proc self;
+                if (procs.TryGetValue(pid, out self) && !string.IsNullOrEmpty(self.Path))
+                    foreach (var p in procs.Values)
+                        if (p.Parent == pid && !string.IsNullOrEmpty(p.Path) && string.CompareOrdinal(self.Created, p.Created) <= 0
+                            && Helper.SamePath(Path.GetDirectoryName(p.Path), Path.GetDirectoryName(self.Path))) children.Add(p);
+
+                using (var sc = new ServiceController(service))
+                {
+                    sc.Stop();
+                    sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(10));
+                    Log.Write("已停止服务 " + service);
+                }
+            }
+            catch (Exception ex) { Log.Error("停止服务 " + service + " 失败", ex); return; }
+            foreach (var p in children) Kill(p.Pid, p.Name);
+        }
+
+        // 已经要求结束的进程。占用设备的程序往往也是服务的子进程，会被找到两次；
+        // 对正在退出的进程再次 Kill 会报“拒绝访问”
+        static readonly HashSet<int> killed = new HashSet<int>();
+
+        static void Kill(int pid, string name)
+        {
+            if (killed.Contains(pid)) return;
+            try
+            {
+                using (var p = Process.GetProcessById(pid))
+                {
+                    // 防止 PID 已被别的程序重新使用
+                    if (!string.Equals(p.ProcessName + ".exe", name, StringComparison.OrdinalIgnoreCase)) return;
+                    p.Kill();
+                    killed.Add(pid);
+                    bool ok = p.WaitForExit(15000);   // 华硕的程序要 5 秒以上才能完全退出
+                    Log.Write((ok ? "已结束 " : "15 秒后仍未退出：") + name + " (PID " + pid + ")");
+                }
+            }
+            catch (ArgumentException) { }   // 已经退出
+            catch (Exception ex) { Log.Error("结束 " + name + " 失败", ex); }
+        }
+
+        public static void Restore(List<string> services)
+        {
+            foreach (string service in services)
+                try
+                {
+                    using (var sc = new ServiceController(service))
+                    {
+                        if (sc.Status == ServiceControllerStatus.Running) continue;
+                        if (sc.Status == ServiceControllerStatus.StopPending) sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
+                        sc.Start();
+                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(15));
+                        Log.Write("已恢复服务 " + service);
+                    }
+                }
+                catch (Exception ex) { Log.Error("恢复服务 " + service + " 失败，重启电脑后会自动启动", ex); }
+        }
+
+        // ---- 以下在托盘程序中调用，以用户身份重新打开应用 ----
+
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetApplicationUserModelId(IntPtr process, ref int length, StringBuilder id);
+
+        public static void FindAppIds(List<Blocker> list)
+        {
+            foreach (var b in list)
+            {
+                IntPtr h = OpenProcess(0x1000, false, b.Pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+                if (h == IntPtr.Zero) continue;
+                try
+                {
+                    int len = 512;
+                    var sb = new StringBuilder(len);
+                    if (GetApplicationUserModelId(h, ref len, sb) == 0) b.AppId = sb.ToString();
+                }
+                finally { CloseHandle(h); }
+            }
+        }
+
+        // 重新打开被结束的应用。先等几秒，它可能已由恢复的服务启动
+        public static void Reopen(List<Blocker> list)
+        {
+            var apps = list.FindAll(b => b.AppId != null && !b.Protected);
+            for (int i = 0; i < 12 && apps.Exists(b => !Running(b.Name)); i++) Thread.Sleep(500);
+            foreach (var b in apps)
+            {
+                if (Running(b.Name)) { Log.Write(b.Name + " 正在运行"); continue; }
+                try
+                {
+                    string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                    using (Process.Start(new ProcessStartInfo(explorer, "\"shell:AppsFolder\\" + b.AppId + "\"") { UseShellExecute = false })) { }
+                    Log.Write("已重新打开 " + b.Name);
+                }
+                catch (Exception ex) { Log.Error("重新打开 " + b.Name + " 失败", ex); }
+            }
+        }
+
+        static bool Running(string name)
+        {
+            var list = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(name));
+            foreach (var p in list) p.Dispose();
+            return list.Length > 0;
         }
     }
 
@@ -186,14 +756,22 @@ namespace TouchToggle
         // 系统程序一律用 System32 下的完整路径，避免从程序所在目录或 PATH 中加载同名程序
         public static string Sys(string exe) { return Path.Combine(Environment.SystemDirectory, exe); }
 
+        [DllImport("kernel32.dll")] static extern int GetOEMCP();
+
         public static int Run(string exe, string args, out string output)
         {
+            // 命令行工具按系统 OEM 代码页输出（中文系统为 936）
+            Encoding oem;
+            try { oem = Encoding.GetEncoding(GetOEMCP()); }
+            catch (Exception) { oem = Encoding.Default; }
             var psi = new ProcessStartInfo(exe, args)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                StandardOutputEncoding = oem,
+                StandardErrorEncoding = oem,
             };
             using (var p = Process.Start(psi))
             {
@@ -233,15 +811,17 @@ namespace TouchToggle
 
         public static string InstalledExe { get { return Path.Combine(InstallDir, "TouchToggle.exe"); } }
 
-        static string DataDir
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TouchToggle"); }
-        }
+        static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TouchToggle");
 
         static string QueueDir { get { return Path.Combine(DataDir, "queue"); } }
 
         // 助手写回的状态（ScreenPad 亮度）。所在目录只有 SYSTEM 和管理员可写，用户只读
         static string StateFile { get { return Path.Combine(DataDir, "state.txt"); } }
+
+        // 已经处理过的请求文件名，保证同一个请求不会执行两次
+        static string DoneFile { get { return Path.Combine(DataDir, "done.txt"); } }
+
+        public static string LogFile { get { return Path.Combine(DataDir, "helper.log"); } }
 
         // 从别处运行的新版本与已安装的后台助手不同，需要重新安装（更新）
         public static bool NeedsUpdate()
@@ -336,38 +916,93 @@ namespace TouchToggle
             catch (Win32Exception) { return "已取消" + what; }
         }
 
+        // 写入请求文件，返回路径。顺便清除以前残留的请求（程序在等待结果时退出就会留下），
+        // 所有请求都会在两分钟内结束等待，更早的一定是残留
+        static string Submit(string content)
+        {
+            try
+            {
+                foreach (var f in new DirectoryInfo(QueueDir).GetFiles("*.req"))
+                    if (DateTime.UtcNow - f.LastWriteTimeUtc > TimeSpan.FromMinutes(2))
+                    {
+                        f.Delete();
+                        Log.Write("已清除残留的请求 " + f.Name);
+                    }
+            }
+            catch (Exception ex) { Log.Error("清除残留请求失败", ex); }
+
+            string req = Path.Combine(QueueDir, Guid.NewGuid().ToString("N") + ".req");
+            File.WriteAllText(req, content, Encoding.UTF8);
+            return req;
+        }
+
         // 同一时间只发出一个请求，助手按顺序处理，不会出现先后颠倒
         public static string Request(List<TouchDevice> targets, bool on)
         {
+            string what = (on ? "开启 " : "关闭 ") + string.Join("、", targets.ConvertAll(d => d.Title).ToArray());
+            Log.Write("请求" + what);
+            var sb = new StringBuilder();
+            foreach (var d in targets) sb.AppendLine((on ? "1 " : "0 ") + d.InstanceId);
+            // 停用过程中“重启后关闭”可能只是一瞬间的中间状态，要等助手处理完才算数
+            string err = SendRequest(sb.ToString(), targets, 25000, (d, finished) => finished ? d.On == on : d.Enabled == on && !d.PendingOff);
+            Log.Write("请求" + what + (err == null ? "：已完成" : "：" + err));
+            return err;
+        }
+
+        // 强制关闭一个设备。blockers 是用户在面板上确认过要结束的程序
+        public static string ForceOff(TouchDevice target, List<Blocker> blockers)
+        {
+            string names = string.Join("、", blockers.ConvertAll(b => b.Name + " (PID " + b.Pid + ")").ToArray());
+            Log.Write("请求强制关闭 " + target.Title + "，用户已确认结束：" + (names.Length == 0 ? "（无）" : names));
+            string content = "F " + target.InstanceId + "|" + string.Join(",", blockers.ConvertAll(b => b.Pid.ToString()).ToArray()) + "\r\n";
+            // 即使设备已经关闭，也要等助手恢复完服务
+            string err = SendRequest(content, new List<TouchDevice> { target }, 100000, (d, finished) => finished && !d.Enabled);
+            Log.Write("请求强制关闭 " + target.Title + (err == null ? "：已完成" : "：" + err));
+            return err;
+        }
+
+        // done(设备, 助手是否已处理完) 判断一个设备是否已达到目标
+        static string SendRequest(string content, List<TouchDevice> targets, int timeout, Func<TouchDevice, bool, bool> done)
+        {
             lock (requestLock)
             {
-                string req = Path.Combine(QueueDir, Guid.NewGuid().ToString("N") + ".req");
-                var sb = new StringBuilder();
-                foreach (var d in targets) sb.AppendLine((on ? "1 " : "0 ") + d.InstanceId);
-                try { File.WriteAllText(req, sb.ToString(), Encoding.UTF8); }
-                catch (Exception) { return "无法提交请求，请重新安装后台助手"; }
+                DateTime start = DateTime.UtcNow;
+                string req;
+                try { req = Submit(content); }
+                catch (Exception ex) { Log.Error("写入请求失败", ex); return "无法提交请求，请重新安装后台助手"; }
 
                 try
                 {
                     string o;
-                    if (Shell.Run(Shell.Sys("schtasks.exe"), "/run /tn " + TaskName, out o) != 0)
+                    int code = Shell.Run(Shell.Sys("schtasks.exe"), "/run /tn " + TaskName, out o);
+                    if (code != 0)
+                    {
+                        Log.Write("启动后台助手失败，schtasks 返回 " + code + "，输出：" + o);
                         return "无法启动后台助手，请重新安装";
+                    }
 
-                    // 轮询设备状态，直到全部生效或超时
+                    // 轮询设备状态，直到全部生效或超时。助手处理完会更新 state.txt
                     var pending = new List<TouchDevice>(targets);
                     var sw = Stopwatch.StartNew();
-                    while (sw.ElapsedMilliseconds < 15000)
+                    long finishedAt = -1;
+                    while (sw.ElapsedMilliseconds < timeout)
                     {
                         Thread.Sleep(250);
+                        var fi = new FileInfo(StateFile);
+                        bool finished = fi.Exists && fi.LastWriteTimeUtc >= start;
                         var now = Devices.Load();
-                        pending.RemoveAll(d =>
+                        pending = targets.FindAll(d =>
                         {
                             TouchDevice cur = now.Find(x => x.InstanceId == d.InstanceId);
-                            return cur == null || cur.Enabled == on;
+                            return cur != null && !done(cur, finished);
                         });
                         if (pending.Count == 0) return null;
+                        if (!finished) continue;
+                        // 助手已处理完，再留一点时间让设备完成启动
+                        if (finishedAt < 0) finishedAt = sw.ElapsedMilliseconds;
+                        if (sw.ElapsedMilliseconds - finishedAt > 1500) break;
                     }
-                    return string.Join("、", pending.ConvertAll(d => d.Title).ToArray()) + "：未生效，可能需要重启";
+                    return string.Join("、", pending.ConvertAll(d => d.Title).ToArray()) + "：操作失败，详见日志";
                 }
                 finally
                 {
@@ -383,13 +1018,18 @@ namespace TouchToggle
             lock (requestLock)
             {
                 DateTime start = DateTime.UtcNow;
-                string req = Path.Combine(QueueDir, Guid.NewGuid().ToString("N") + ".req");
-                try { File.WriteAllText(req, raw < 0 ? "Q\r\n" : "B " + raw + "\r\n", Encoding.UTF8); }
-                catch (Exception) { return -2; }
+                string req;
+                try { req = Submit(raw < 0 ? "Q\r\n" : "B " + raw + "\r\n"); }
+                catch (Exception ex) { Log.Error("写入请求失败", ex); return -2; }
                 try
                 {
                     string o;
-                    if (Shell.Run(Shell.Sys("schtasks.exe"), "/run /tn " + TaskName, out o) != 0) return -2;
+                    int code = Shell.Run(Shell.Sys("schtasks.exe"), "/run /tn " + TaskName, out o);
+                    if (code != 0)
+                    {
+                        Log.Write("启动后台助手失败，schtasks 返回 " + code + "，输出：" + o);
+                        return -2;
+                    }
                     var sw = Stopwatch.StartNew();
                     while (sw.ElapsedMilliseconds < 8000)
                     {
@@ -399,6 +1039,7 @@ namespace TouchToggle
                         int v = ReadState();
                         if (v != -2) return v;
                     }
+                    Log.Write("后台助手 8 秒内没有返回 ScreenPad 亮度");
                     return -2;
                 }
                 finally
@@ -448,6 +1089,7 @@ namespace TouchToggle
                 }
 
                 CreateDataDir(sid);
+                Log.Open(LogFile, "助手");   // 目录重建之后才能确定它可信
 
                 // 任务以 SYSTEM 运行（不继承用户环境变量）；只授予该用户读取和运行任务的权限
                 string xml =
@@ -469,12 +1111,17 @@ namespace TouchToggle
                 int code;
                 try { code = Shell.Run(Shell.Sys("schtasks.exe"), "/create /tn " + TaskName + " /xml \"" + tmp + "\" /f", out o); }
                 finally { File.Delete(tmp); }
-                if (code != 0) return 2;
+                if (code != 0)
+                {
+                    Log.Write("注册计划任务失败，schtasks 返回 " + code + "，输出：" + o);
+                    return 2;
+                }
 
                 Shell.Run(Shell.Sys("schtasks.exe"), "/delete /tn " + LegacyTaskName + " /f", out o);
+                Log.Write("后台助手已安装，版本 " + Application.ProductVersion);
                 return 0;
             }
-            catch (Exception) { return 1; }
+            catch (Exception ex) { Log.Error("安装后台助手失败", ex); return 1; }
         }
 
         // %ProgramData%\TouchToggle：SYSTEM 和管理员完全控制，该用户只读；queue 子目录该用户可修改
@@ -525,8 +1172,9 @@ namespace TouchToggle
         }
 
         // 由计划任务以 SYSTEM 身份启动：执行队列中的请求。对队列只读；只接受当前枚举到的触摸类设备；
-        // 忽略两分钟前的旧请求（托盘程序异常退出时可能残留）。请求格式（每行一条）：
+        // 忽略两分钟前的旧请求，处理过的请求记在 done.txt 里，不会因为文件残留而重复执行。请求格式（每行一条）：
         //   1 <设备实例ID> / 0 <设备实例ID>   启用 / 禁用触摸设备
+        //   F <设备实例ID>|<PID>,<PID>        强制关闭，竖线后是用户确认过可以结束的程序
         //   B <20-255>                        设置 ScreenPad 背光
         //   Q                                 只查询 ScreenPad 背光
         // 处理完后把 ScreenPad 背光写入 state.txt（管理员所有的目录）。
@@ -534,9 +1182,11 @@ namespace TouchToggle
         {
             string dir = QueueDir;
             if (!Directory.Exists(dir) || IsLink(dir) || IsLink(DataDir)) return 0;
+            Log.Open(LogFile, "助手");
             List<TouchDevice> devices = null;
             var files = new List<FileInfo>(new DirectoryInfo(dir).GetFiles("*.req"));
             files.Sort((a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+            files = TakeNew(files);
             foreach (var f in files)
             {
                 try
@@ -548,17 +1198,29 @@ namespace TouchToggle
                         int raw;
                         if (line.StartsWith("B ") && int.TryParse(line.Substring(2).Trim(), out raw))
                         {
-                            try { Atk.SetScreenPad(raw); } catch (Exception) { }
+                            try { Atk.SetScreenPad(raw); } catch (Exception ex) { Log.Error("设置 ScreenPad 亮度失败", ex); }
                             continue;
                         }
-                        if (line.Length < 3 || (line[0] != '0' && line[0] != '1') || line[1] != ' ') continue;
+                        if (line.Length < 3 || "01F".IndexOf(line[0]) < 0 || line[1] != ' ') continue;
                         string id = line.Substring(2).Trim();
+                        HashSet<int> confirmed = null;
+                        if (line[0] == 'F')
+                        {
+                            confirmed = new HashSet<int>();
+                            int bar = id.LastIndexOf('|'), n;
+                            if (bar < 0) continue;
+                            foreach (string s in id.Substring(bar + 1).Split(','))
+                                if (int.TryParse(s, out n)) confirmed.Add(n);
+                            id = id.Substring(0, bar);
+                        }
                         if (devices == null) devices = Devices.Load();
                         TouchDevice d = devices.Find(x => string.Equals(x.InstanceId, id, StringComparison.OrdinalIgnoreCase));
-                        if (d != null && d.Enabled != (line[0] == '1')) Devices.SetEnabled(d, line[0] == '1');
+                        if (d == null) { Log.Write("忽略请求，找不到触摸设备：" + id); continue; }
+                        if (confirmed != null) { Devices.ForceOff(d, confirmed); devices = null; }   // 设备已重新加载，下一条重新枚举
+                        else if (d.On != (line[0] == '1')) Devices.SetEnabled(d, line[0] == '1');
                     }
                 }
-                catch (Exception) { }
+                catch (Exception ex) { Log.Error("处理请求失败", ex); }
             }
 
             try
@@ -570,8 +1232,20 @@ namespace TouchToggle
                 if (File.Exists(StateFile)) File.Replace(tmp, StateFile, null);
                 else File.Move(tmp, StateFile);
             }
-            catch (Exception) { }
+            catch (Exception ex) { Log.Error("写入状态失败", ex); }
             return 0;
+        }
+
+        // 去掉已经处理过的请求，并在执行前先记下这一批。记录只保留仍在队列里的文件名，不会越来越长
+        static List<FileInfo> TakeNew(List<FileInfo> files)
+        {
+            var done = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try { if (File.Exists(DoneFile)) done.UnionWith(File.ReadAllLines(DoneFile, Encoding.UTF8)); }
+            catch (Exception ex) { Log.Error("读取请求记录失败", ex); }
+            var fresh = files.FindAll(f => !done.Contains(f.Name));
+            try { File.WriteAllLines(DoneFile, files.ConvertAll(f => f.Name).ToArray(), Encoding.UTF8); }
+            catch (Exception ex) { Log.Error("写入请求记录失败", ex); }
+            return fresh;
         }
     }
 
@@ -948,7 +1622,7 @@ namespace TouchToggle
     class RowItem : Item
     {
         public string Key, Glyph, Title, Detail;
-        public bool On, Busy, Last, NoToggle;
+        public bool On, Busy, Last, NoToggle, Pending;
         public float Anim;
         public bool Seen;
         public TouchDevice Device;
@@ -978,12 +1652,13 @@ namespace TouchToggle
 
         const string GlyphTouch = "\uE7C9", GlyphPen = "\uEDC6", GlyphTouchpad = "\uEFA5", GlyphShield = "\uEA18",
                      GlyphRefresh = "\uE72C", GlyphPower = "\uE7E8", GlyphStartup = "\uE7B5",
-                     GlyphBrightness = "\uE706", GlyphLink = "\uE71B";
+                     GlyphBrightness = "\uE706", GlyphLink = "\uE71B", GlyphLog = "\uE7C3";
         const string SettingsKey = @"Software\TouchToggle";
 
         public event Action<List<TouchDevice>> DevicesChanged;
         public event Action Installed;
         public event Action Uninstalled;
+        public event Action<string> Notify;   // 面板已收起时，用托盘气泡告知结果
 
         Theme T;
         float s = 1;
@@ -1004,9 +1679,16 @@ namespace TouchToggle
         readonly List<RectangleF> cards = new List<RectangleF>();
         readonly LinkItem refreshBtn = new LinkItem { Glyph = GlyphRefresh };
         readonly LinkItem exitBtn = new LinkItem { Glyph = GlyphPower, Text = "退出" };
+        readonly LinkItem logBtn = new LinkItem { Glyph = GlyphLog, Text = "日志" };
         readonly LinkItem installBtn = new LinkItem { Text = "立即安装", Filled = true };
         readonly LinkItem uninstallBtn = new LinkItem { Text = "卸载" };
-        RectangleF errorRect, installRect, footerRect, viewRect;
+        // 强制关闭前的二次确认：要关闭的设备和占用它的程序。forceTarget 为 null 时不显示
+        TouchDevice forceTarget;
+        List<Blocker> forceBlockers = new List<Blocker>();
+        bool forcing;
+        readonly LinkItem forceBtn = new LinkItem { Text = "强制关闭", Filled = true };
+        readonly LinkItem forceCancelBtn = new LinkItem { Text = "取消" };
+        RectangleF errorRect, installRect, forceRect, footerRect, viewRect;
         Item hovered;
         float scroll, scrollMax;
         Size layoutSize;         // 布局算出的尺寸（窗口可能被系统限制得比它小，截图按它来画）
@@ -1027,8 +1709,11 @@ namespace TouchToggle
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
             refreshBtn.Click = () => { error = null; Reload(); };
             exitBtn.Click = () => Application.Exit();
+            logBtn.Click = () => { error = Log.View(); LayoutItems(); };
             installBtn.Click = Install;
             uninstallBtn.Click = Uninstall;
+            forceBtn.Click = ForceOff;
+            forceCancelBtn.Click = () => { forceTarget = null; LayoutItems(); };
             unison = ReadSetting("Unison") == 1;
             unisonBtn.Click = () =>
             {
@@ -1172,8 +1857,8 @@ namespace TouchToggle
                     }
                     bool ok = false;
                     try { ok = Brightness.Set(d, target); }
-                    catch (Exception ex) { Debug.WriteLine(ex); }
-                    if (!ok) failed = true;
+                    catch (Exception ex) { Log.Error("调节亮度出错", ex); }
+                    if (!ok) { failed = true; Log.Write(d.Name + "：亮度调到 " + target + " 失败"); }
                     lock (d) d.Applied = target;
                 }
                 if (failed)
@@ -1203,7 +1888,7 @@ namespace TouchToggle
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try { work(); }
-                catch (Exception ex) { Debug.WriteLine(ex); }
+                catch (Exception ex) { Log.Error("后台操作出错", ex); }
                 Post(done);
             });
         }
@@ -1244,12 +1929,27 @@ namespace TouchToggle
             installed = Helper.IsInstalled();
             MergeDisplays(Brightness.Load(installed ? Helper.ScreenPad(-1) : -1));
             LayoutItems();
+            foreach (var r in rows.Values) r.Anim = r.On ? 1 : 0;   // 截图不播放动画，直接停在最终位置
         }
 
         void SetDevices(List<TouchDevice> list)
         {
+            LogChanges(devices, list);
             devices = list;
             if (DevicesChanged != null) DevicesChanged(list);
+        }
+
+        // 记录设备状态的每次变化，包括不是由本程序引起的
+        static void LogChanges(List<TouchDevice> before, List<TouchDevice> after)
+        {
+            foreach (var d in after)
+            {
+                var old = before.Find(x => x.InstanceId == d.InstanceId);
+                if (old == null) Log.Write("发现设备 " + d.Title + " [" + d.InstanceId + "]：" + d.StateText);
+                else if (old.StateText != d.StateText) Log.Write("状态变化 " + d.Title + " [" + d.InstanceId + "]：" + old.StateText + " → " + d.StateText);
+            }
+            foreach (var d in before)
+                if (!after.Exists(x => x.InstanceId == d.InstanceId)) Log.Write("设备消失 " + d.Title + " [" + d.InstanceId + "]");
         }
 
         void Run(List<RowItem> targets, bool on)
@@ -1281,6 +1981,74 @@ namespace TouchToggle
                 LayoutItems();
                 anim.Start();
             });
+        }
+
+        // 第一步：查出占用设备的程序，显示确认卡片
+        void AskForce(TouchDevice d)
+        {
+            if (forcing) return;
+            forcing = true;
+            error = null;
+            List<Blocker> found = null;
+            Background(() =>
+            {
+                var list = Blocking.Find(d.InstanceId);
+                Blocking.FindAppIds(list);
+                found = list;
+            }, () =>
+            {
+                forcing = false;
+                if (found == null) error = "无法查询占用设备的程序，详见日志";
+                else { forceTarget = d; forceBlockers = found; }
+                scroll = 0;
+                LayoutItems();
+            });
+        }
+
+        // 第二步：用户确认后执行
+        void ForceOff()
+        {
+            var d = forceTarget;
+            RowItem row;
+            if (d == null || forcing || !rows.TryGetValue(d.InstanceId, out row) || row.Busy) return;
+            var blockers = forceBlockers.FindAll(b => !b.Protected);
+            forceTarget = null;
+            forcing = true;
+            row.Busy = true;
+            LayoutItems();
+            anim.Start();
+
+            string err = "强制关闭失败，详见日志";
+            List<TouchDevice> fresh = null;
+            Background(() =>
+            {
+                err = Helper.ForceOff(d, blockers);
+                fresh = Devices.Load();
+            }, () =>
+            {
+                forcing = false;
+                row.Busy = false;
+                error = err;
+                if (fresh != null) SetDevices(fresh);
+                LayoutItems();
+                anim.Start();
+                if (!Visible && Notify != null) Notify(err ?? d.Title + "已关闭");
+                Background(() => Blocking.Reopen(blockers), () => { });
+            });
+        }
+
+        // 确认卡片上的清单：占用设备的程序，以及会一起停止的服务
+        static List<string> ForceLines(List<Blocker> blockers)
+        {
+            var lines = new List<string>();
+            foreach (var b in blockers)
+                lines.Add(b.Name + " · " + (b.Protected ? "系统程序，不会结束" : b.Restores ? "稍后自动恢复" : "需要自己重新打开"));
+            foreach (var b in blockers)
+            {
+                string line = "服务 " + b.Service + " · 稍后自动恢复";
+                if (b.Service != null && !b.Protected && !lines.Contains(line)) lines.Add(line);
+            }
+            return lines;
         }
 
         void ToggleAutoStart(RowItem r)
@@ -1383,6 +2151,20 @@ namespace TouchToggle
             }
             else installRect = RectangleF.Empty;
 
+            // 强制关闭的确认卡片。设备已不是“重启后关闭”时自动收起
+            if (forceTarget != null && !devices.Exists(d => d.InstanceId == forceTarget.InstanceId && d.PendingOff)) forceTarget = null;
+            if (forceTarget != null)
+            {
+                forceRect = new RectangleF(pad, y, W - 2 * pad, S(138) + ForceLines(forceBlockers).Count * S(20));
+                float by = forceRect.Bottom - S(16) - S(32);
+                forceBtn.R = new RectangleF(forceRect.Right - S(16) - S(92), by, S(92), S(32));
+                forceCancelBtn.R = new RectangleF(forceBtn.R.X - S(8) - S(64), by, S(64), S(32));
+                clickables.Add(forceBtn);
+                clickables.Add(forceCancelBtn);
+                y += forceRect.Height + S(16);
+            }
+            else forceRect = RectangleF.Empty;
+
             // 亮度
             sliders.Clear();
             if (displays.Count > 0)
@@ -1433,16 +2215,25 @@ namespace TouchToggle
                     var d = group[i];
                     var r = GetRow(d.InstanceId);
                     live.Add(r.Key);
-                    if (!r.Busy) r.On = d.Enabled;
+                    if (!r.Busy) r.On = d.On;
                     Settle(r);
                     r.Device = d;
                     r.Title = d.Title;
-                    r.Detail = d.Detail;
+                    r.Pending = d.PendingOff;
+                    r.Detail = d.PendingOff ? "重启后关闭" : d.Detail;
                     r.Glyph = kind == "触摸屏" ? GlyphTouch : kind == "手写笔" ? GlyphPen : GlyphTouchpad;
                     r.Last = i == group.Count - 1;
                     r.R = new RectangleF(card.X, y + i * rowH, card.Width, rowH);
                     var row = r;
                     r.Click = () => Run(new List<RowItem> { row }, !row.On);
+                    if (d.PendingOff && !r.Busy && installed && !needsUpdate)
+                    {
+                        // 加在这一行之前，点击时优先命中
+                        var force = new LinkItem { Text = "强制关闭", Accent = true };
+                        force.R = new RectangleF(r.R.Right - S(16) - S(40) - S(8) - S(72), r.R.Y + (rowH - S(30)) / 2, S(72), S(30));
+                        force.Click = () => AskForce(d);
+                        clickables.Add(force);
+                    }
                     clickables.Add(r);
                     drawRows.Add(r);
                     groupRows.Add(r);
@@ -1450,7 +2241,7 @@ namespace TouchToggle
 
                 if (group.Count > 1)
                 {
-                    bool anyOn = group.Exists(d => d.Enabled);
+                    bool anyOn = group.Exists(d => d.On);
                     var all = new LinkItem { Text = anyOn ? "全部关闭" : "全部开启", Accent = true };
                     all.R = new RectangleF(sec.Right - S(76), sec.Y - S(4), S(80), S(28));
                     all.Click = () => Run(groupRows, !anyOn);
@@ -1520,6 +2311,8 @@ namespace TouchToggle
             footerRect = new RectangleF(0, height - footerH, W, footerH);
             exitBtn.R = new RectangleF(W - S(16) - S(84), footerRect.Y + S(12), S(84), S(32));
             clickables.Add(exitBtn);
+            logBtn.R = new RectangleF(exitBtn.R.X - S(4) - S(84), exitBtn.R.Y, S(84), S(32));
+            clickables.Add(logBtn);
             y = height;
 
             foreach (var k in new List<string>(rows.Keys))
@@ -1552,6 +2345,7 @@ namespace TouchToggle
             try { if (GetDpiForMonitor(MonitorFromPoint(cursor, 2), 0, out dx, out dy) == 0) scale = dx / 96f; }
             catch (Exception) { }   // Windows 8.1 之前没有该函数
             error = null;
+            forceTarget = null;
             scroll = 0;
             anchor = cursor;
             ApplyTheme(null, scale);
@@ -1637,7 +2431,7 @@ namespace TouchToggle
         Item HitTest(Point p)
         {
             bool inView = viewRect.Contains(p);
-            return clickables.Find(c => c.R.Contains(p) && (inView || c == refreshBtn || c == exitBtn));
+            return clickables.Find(c => c.R.Contains(p) && (inView || c == refreshBtn || c == exitBtn || c == logBtn));
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -1732,6 +2526,8 @@ namespace TouchToggle
             foreach (var d in devices) if (d.Kind == "触摸屏") { total++; if (d.Enabled) on++; }
             Text_(g, "触摸与亮度", fTitle, T.Text, new RectangleF(S(20), S(16), S(260), S(24)));
             string status = total == 0 ? "未检测到触摸屏" : on == total ? "所有触摸屏已开启" : on == 0 ? "所有触摸屏已关闭" : on + " / " + total + " 块触摸屏已开启";
+            int pending = devices.FindAll(d => d.Kind == "触摸屏" && d.PendingOff).Count;
+            if (pending > 0) status += "，" + pending + " 块重启后关闭";
             Text_(g, status, fSub, T.Sub, new RectangleF(S(20), S(40), S(260), S(20)));
             DrawLink(g, refreshBtn);
 
@@ -1758,6 +2554,26 @@ namespace TouchToggle
                     TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | Clip);
             }
 
+            if (!forceRect.IsEmpty)
+            {
+                Fill(g, forceRect, S(8), T.Card);
+                using (var p = Round(Inset(forceRect, 0.5f), S(8)))
+                using (var pen = new Pen(Color.FromArgb(90, T.Accent)))
+                    g.DrawPath(pen, p);
+                float fx = forceRect.X + S(16), fw = forceRect.Width - S(32), fy = forceRect.Y + S(14);
+                Text_(g, "强制关闭" + forceTarget.Title + "？", fRow, T.Text, new RectangleF(fx, fy, fw, S(24)));
+                fy += S(28);
+                bool none = forceBlockers.Count == 0;
+                Text_(g, none ? "没有查到占用它的程序，可以直接尝试。" : "以下程序正在占用它，会先被结束：", fSmall, T.Sub, new RectangleF(fx, fy, fw, S(20)));
+                fy += S(20);
+                foreach (string line in ForceLines(forceBlockers))
+                {
+                    Text_(g, line, fSmall, T.Text, new RectangleF(fx + S(8), fy, fw - S(8), S(20)));
+                    fy += S(20);
+                }
+                Text_(g, none ? "这块屏幕的触摸和手写笔会短暂中断。" : "相关功能会短暂中断，未保存的内容会丢失。", fSmall, T.Sub, new RectangleF(fx, fy, fw, S(20)));
+            }
+
             foreach (var sec in sections)
             {
                 if (sec.Value.StartsWith("\0")) continue;
@@ -1778,7 +2594,7 @@ namespace TouchToggle
             foreach (var c in clickables)
             {
                 var l = c as LinkItem;
-                if (l != null && l != refreshBtn && l != exitBtn) DrawLink(g, l);
+                if (l != null && l != refreshBtn && l != exitBtn && l != logBtn) DrawLink(g, l);
             }
             g.ResetClip();
 
@@ -1795,7 +2611,9 @@ namespace TouchToggle
             using (var b = new SolidBrush(T.Footer)) g.FillRectangle(b, footerRect);
             using (var pen = new Pen(T.Dark ? Theme.Rgb(44, 44, 44) : Theme.Rgb(224, 224, 224)))
                 g.DrawLine(pen, footerRect.X, footerRect.Y, footerRect.Right, footerRect.Y);
-            Text_(g, "更改立即生效", fSmall, T.Sub, new RectangleF(S(20), footerRect.Y, S(200), footerRect.Height));
+            Text_(g, devices.Exists(d => d.PendingOff) ? "部分更改重启后生效" : "更改立即生效", fSmall, T.Sub,
+                new RectangleF(S(20), footerRect.Y, logBtn.R.X - S(24), footerRect.Height));
+            DrawLink(g, logBtn);
             DrawLink(g, exitBtn);
 
             // 窗口描边
@@ -1818,7 +2636,7 @@ namespace TouchToggle
 
             float tx = R.X + S(62), tw = R.Right - S(r.NoToggle ? 84 : 72) - tx;
             Text_(g, r.Title, fRow, T.Text, new RectangleF(tx, R.Y + S(10), tw, S(22)));
-            Text_(g, r.Busy ? "正在应用…" : r.Detail, fSmall, r.Busy ? T.Accent : T.Sub, new RectangleF(tx, R.Y + S(32), tw, S(18)));
+            Text_(g, r.Busy ? "正在应用…" : r.Detail, fSmall, r.Busy || r.Pending ? T.Accent : T.Sub, new RectangleF(tx, R.Y + S(32), tw, S(18)));
 
             if (!r.NoToggle)
                 DrawToggle(g, new RectangleF(R.Right - S(16) - S(40), R.Y + (R.Height - S(20)) / 2, S(40), S(20)), r.Anim, r.Busy, r.Hover);
@@ -1981,10 +2799,12 @@ namespace TouchToggle
             flyout.DevicesChanged += UpdateTray;
             flyout.Installed += OnInstalled;
             flyout.Uninstalled += OnUninstalled;
+            flyout.Notify += text => tray.ShowBalloonTip(4000, "TouchToggle", text, ToolTipIcon.Info);
 
             var renderer = new MenuRenderer();
             var menu = new ContextMenuStrip { Renderer = renderer, ShowImageMargin = false, Padding = new Padding(4) };
             menu.Items.Add("打开面板", null, (o, e) => flyout.ToggleAt(Cursor.Position));
+            menu.Items.Add("查看日志", null, (o, e) => Log.View());
             menu.Items.Add("退出", null, (o, e) => Application.Exit());
             menu.Opening += (o, e) => renderer.T = Theme.Current(null);
             tray.ContextMenuStrip = menu;
@@ -2012,6 +2832,7 @@ namespace TouchToggle
 
         void OnUninstalled()
         {
+            Log.Clear();
             if (Helper.RunningInstalled)
             {
                 // 安装目录即将被删除
@@ -2055,11 +2876,14 @@ namespace TouchToggle
             }
 
             string text = screens.Count == 0 ? "触摸设备：未检测到触摸屏" : "触摸屏 " + on + "/" + screens.Count + " 已开启";
+            int pending = screens.FindAll(d => d.PendingOff).Count;
+            if (pending > 0) text += "，" + pending + " 块重启后关闭";
             tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
         }
 
         protected override void ExitThreadCore()
         {
+            Log.Write("程序退出");
             timer.Stop();
             tray.Visible = false;
             tray.Dispose();
@@ -2133,6 +2957,14 @@ namespace TouchToggle
                 try { owned = mutex.WaitOne(relaunch ? 5000 : 0); }
                 catch (AbandonedMutexException) { owned = true; }
                 if (!owned) return 0;
+                Log.Open(Log.UserFile, "界面");
+                Log.Write("程序启动，版本 " + Application.ProductVersion + "，" + Environment.OSVersion.VersionString);
+                AppDomain.CurrentDomain.UnhandledException += (o, e) => Log.Write("程序崩溃：" + e.ExceptionObject);
+                Application.ThreadException += (o, e) =>
+                {
+                    Log.Error("界面出错", e.Exception);
+                    MessageBox.Show("发生错误，详情已写入日志：\n" + e.Exception.Message, "TouchToggle", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                };
                 try { Application.Run(new TrayApp(Array.IndexOf(args, "--installed") >= 0)); }
                 finally { mutex.ReleaseMutex(); }
             }
